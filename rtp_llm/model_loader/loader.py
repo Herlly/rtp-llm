@@ -22,6 +22,7 @@ from rtp_llm.model_loader.tensor_source import DatabaseTensorSource, TensorColle
 from rtp_llm.model_loader.weight_module import CustomAtomicWeight, WeightModule
 from rtp_llm.ops import EplbMode, TaskType, VitSeparation
 from rtp_llm.utils.database import BaseDatabase
+from rtp_llm.utils.fastsafetensors_loader import closing_weight_iterator
 from rtp_llm.utils.model_weight import W, WeightStyle, identity
 from rtp_llm.utils.module_util import has_module
 from rtp_llm.utils.time_util import timer_wrapper
@@ -414,60 +415,66 @@ class ModelLoader:
             device,
             True,
             stacked_key_config=stacked_key_config,
+            required_tensor_names=tensor_to_weight_map.keys(),
         )
 
         _inline_count = 0
         _total_count = 0
-        for key, loaded_tensor in all_tensors:
-            if key not in tensor_to_weight_map:
-                continue
-            weight_info = tensor_to_weight_map[key]
-            _total_count += 1
+        with closing_weight_iterator(all_tensors):
+            for key, loaded_tensor in all_tensors:
+                if key not in tensor_to_weight_map:
+                    continue
+                weight_info = tensor_to_weight_map[key]
+                _total_count += 1
 
-            if inline_fp8 and self._should_inline_fp8_quantize(weight_info):
-                if (
-                    loaded_tensor.dtype != torch.float8_e4m3fn
-                    and loaded_tensor.dim() == 2
-                ):
-                    fp8_tensor, scale = per_channel_cast_to_fp8_expert(loaded_tensor)
-                    complete = weight_info.collector.store_fp8_quantized(
-                        key, fp8_tensor, scale
-                    )
-                    del loaded_tensor, fp8_tensor, scale
-                    _inline_count += 1
+                if inline_fp8 and self._should_inline_fp8_quantize(weight_info):
+                    if (
+                        loaded_tensor.dtype != torch.float8_e4m3fn
+                        and loaded_tensor.dim() == 2
+                    ):
+                        fp8_tensor, scale = per_channel_cast_to_fp8_expert(
+                            loaded_tensor
+                        )
+                        complete = weight_info.collector.store_fp8_quantized(
+                            key, fp8_tensor, scale
+                        )
+                        del loaded_tensor, fp8_tensor, scale
+                        _inline_count += 1
+                    else:
+                        complete = weight_info.collector.store_tensor(
+                            key, loaded_tensor
+                        )
                 else:
                     complete = weight_info.collector.store_tensor(key, loaded_tensor)
-            else:
-                complete = weight_info.collector.store_tensor(key, loaded_tensor)
 
-            if inline_fp8 and _total_count % 500 == 0 and torch.cuda.is_available():
-                torch.cuda.empty_cache()
-            if _total_count % 5000 == 0 and torch.cuda.is_available():
-                alloc_gb = torch.cuda.memory_allocated() / (1024**3)
-                reserved_gb = torch.cuda.memory_reserved() / (1024**3)
-                logging.info(
-                    f"fastsafetensor loading progress: {_total_count} tensors, "
-                    f"{_inline_count} inline-fp8, "
-                    f"GPU alloc={alloc_gb:.1f}GiB reserved={reserved_gb:.1f}GiB"
-                )
-            if complete:
-                tensors = weight_info.weight.load(
-                    tensor_source=weight_info.collector,
-                    layer_id=weight_info.layer_id,
-                    device=device,
-                    load_config=self._load_config,
-                )
-                for name, tensor in tensors.items():
-                    if weight_info.layer_id is not None:
-                        model_weights.set_layer_weight(
-                            weight_info.layer_id, name, tensor
-                        )
-                    else:
-                        model_weights.set_global_weight(name, tensor)
-                weight_info.collector.clear()
-                if inline_fp8:
+                if inline_fp8 and _total_count % 500 == 0 and torch.cuda.is_available():
                     torch.cuda.empty_cache()
-                    gc.collect()
+                if _total_count % 5000 == 0 and torch.cuda.is_available():
+                    alloc_gb = torch.cuda.memory_allocated() / (1024**3)
+                    reserved_gb = torch.cuda.memory_reserved() / (1024**3)
+                    logging.info(
+                        f"fastsafetensor loading progress: {_total_count} tensors, "
+                        f"{_inline_count} inline-fp8, "
+                        f"GPU alloc={alloc_gb:.1f}GiB reserved={reserved_gb:.1f}GiB"
+                    )
+                if complete:
+                    tensors = weight_info.weight.load(
+                        tensor_source=weight_info.collector,
+                        layer_id=weight_info.layer_id,
+                        device=device,
+                        load_config=self._load_config,
+                    )
+                    for name, tensor in tensors.items():
+                        if weight_info.layer_id is not None:
+                            model_weights.set_layer_weight(
+                                weight_info.layer_id, name, tensor
+                            )
+                        else:
+                            model_weights.set_global_weight(name, tensor)
+                    weight_info.collector.clear()
+                    if inline_fp8:
+                        torch.cuda.empty_cache()
+                        gc.collect()
 
         _fallback_count = 0
         for weight_info in weight_info_list:

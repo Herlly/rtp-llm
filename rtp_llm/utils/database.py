@@ -4,7 +4,17 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any, Dict, Generator, List, Optional, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Generator,
+    Iterable,
+    List,
+    Optional,
+    Tuple,
+    Union,
+)
 
 import torch
 from tqdm.auto import tqdm
@@ -311,51 +321,30 @@ class CkptDatabase(BaseDatabase):
         device: str,
         use_tqdm_on_load: bool,
         stacked_key_config: Optional[Dict[str, str]] = None,
+        required_tensor_names: Optional[Iterable[str]] = None,
+        stats_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
-        from fastsafetensors import ParallelLoader, SingleGroup
+        from fastsafetensors import SingleGroup
 
-        from rtp_llm.model_loader.per_expert_parallel_loader import (
-            PerExpertParallelLoader,
+        from rtp_llm.utils.fastsafetensors_loader import iterate_weights
+
+        if torch.distributed.is_initialized():
+            pg = torch.distributed.group.WORLD
+        else:
+            pg = SingleGroup()
+        files = sorted(file.file_name for file in self.pretrain_file_list)
+        if device == "cuda":
+            device = f"cuda:{pg.rank()}"
+        return iterate_weights(
+            pg,
+            files,
+            device=device,
+            use_tqdm_on_load=use_tqdm_on_load,
+            stacked_key_config=stacked_key_config,
+            required_tensor_names=required_tensor_names,
+            distributed=torch.distributed,
+            stats_callback=stats_callback,
         )
-
-        def iterator(device: str, use_tqdm_on_load: bool):
-            if torch.distributed.is_initialized():
-                pg = torch.distributed.group.WORLD
-            else:
-                pg = SingleGroup()
-
-            hf_weights_files = sorted(
-                [file.file_name for file in self.pretrain_file_list]
-            )
-            if device == "cuda":
-                device = f"cuda:{pg.rank()}"
-                logging.debug(f"origin device is cuda, set to {device}")
-
-            # FASTSAFETENSORS_NOGDS=1 forces the 'nogds' copier (skips the
-            # fast_safetensors C++ extension), needed when the patched
-            # 0.1.20+ali wheel is installed without the underscore-named
-            # native helper (e.g. dev environments where torch ABI does not
-            # match the prebuilt fast_safetensors).
-            use_nogds = os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1"
-            loader_kwargs: Dict[str, Any] = dict(
-                pg=pg,
-                hf_weights_files=hf_weights_files,
-                use_tqdm_on_load=use_tqdm_on_load,
-                device=device,
-                bbuf_size_kb=1024 * 1024 * 2,
-                use_shm=not use_nogds,
-                nogds=use_nogds,
-            )
-            if stacked_key_config:
-                loader = PerExpertParallelLoader(stacked_key_config, **loader_kwargs)
-            else:
-                loader = ParallelLoader(**loader_kwargs)
-            try:
-                yield from loader.iterate_weights()
-            finally:
-                loader.loader.close()
-
-        return iterator(device, use_tqdm_on_load)
 
     def get_lora_tensor_names(self, config_name: str) -> List[str]:
         return self.lora_ckpt.get_lora_tensor_names(config_name)

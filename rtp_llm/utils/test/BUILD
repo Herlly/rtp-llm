@@ -1,6 +1,12 @@
 load("@arch_config//:arch_select.bzl", "requirement")
 load("//rtp_llm/test/smoke:defs.bzl", "custom_smoke_test")
 
+py_test(
+    name = "fastsafetensors_loader_test",
+    srcs = ["fastsafetensors_loader_test.py"],
+    deps = ["//rtp_llm:fastsafetensors_loader"],
+)
+
 requirement([
     "grpcio",
     "protobuf",
