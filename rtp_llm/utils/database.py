@@ -289,7 +289,15 @@ class CkptDatabase(BaseDatabase):
         use_tqdm_on_load: bool,
         stacked_key_config: Optional[Dict[str, str]] = None,
         local_copyout_filter: Optional[Callable[[str], bool]] = None,
+        stats_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
     ):
+        """Iterate weights using the wrapper's existing environment configuration.
+
+        ``stats_callback`` runs only after complete iteration and successful
+        close. It can inspect transport counters without replacing AutoLoader
+        or retaining its registrations. Partial iteration and failed cleanup
+        must never report successful completion.
+        """
         from fastsafetensors import AutoLoader, SingleGroup
 
         # Progress and buffering are configured by the pinned wrapper.
@@ -328,6 +336,21 @@ class CkptDatabase(BaseDatabase):
                 raise
             else:
                 loader.close()
+                try:
+                    get_stats = getattr(loader, "get_stats", None)
+                    stats = {} if get_stats is None else dict(get_stats())
+                except Exception:
+                    logging.warning("FastSafeTensors stats unavailable", exc_info=True)
+                    stats = {}
+                transport_stats = {
+                    name: value
+                    for name, value in stats.items()
+                    if name.startswith("gdr_") or name in ("tcp_bytes", "h2d_bytes", "read_requests", "read_time_us", "cleanup_errors")
+                }
+                if transport_stats:
+                    logging.info("FastSafeTensors transport: %s", transport_stats)
+                if stats_callback is not None:
+                    stats_callback(stats)
 
         return iterator(device)
 
