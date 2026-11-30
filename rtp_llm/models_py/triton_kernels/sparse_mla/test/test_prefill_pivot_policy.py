@@ -12,10 +12,13 @@ from torch import nn
 
 from rtp_llm.models_py.triton_kernels.sparse_mla.prefill_pivot import PrefillPivotConfig
 from rtp_llm.models_py.triton_kernels.sparse_mla.prefill_pivot_policy import (
+    GLM5_INDEX_REUSE_ENV,
+    resolve_glm53_index_reuse_mode,
     resolve_prefill_pivot_layers,
 )
 
 FULL_LAYERS = (0, 1, 2, *range(6, 78, 4))
+SHARED_LAYERS = tuple(i for i in range(78) if i not in FULL_LAYERS)
 
 
 def model_config():
@@ -44,6 +47,7 @@ class PrefillPivotPolicyTest(unittest.TestCase):
         env = patch.dict(
             os.environ,
             {
+                GLM5_INDEX_REUSE_ENV: "",
                 "GLM5_PREFILL_PIVOT_MODE": "layerwise",
                 "GLM5_PREFILL_PIVOT_LAYER_CONFIG": str(self.path),
                 "GLM5_PREFILL_PIVOT_NATIVE_LAYERS": "",
@@ -75,9 +79,16 @@ class PrefillPivotPolicyTest(unittest.TestCase):
         os.environ["GLM5_PREFILL_PIVOT_NATIVE_LAYERS"] = "62, 38,34"
         del os.environ["GLM5_PREFILL_PIVOT_LAYER_CONFIG"]
         settings = resolve_prefill_pivot_layers(model_config())
-        self.assertEqual({i for i, s in enumerate(settings) if s == "native"}, {34, 38, 62})
-        self.assertEqual({i for i, s in enumerate(settings) if s == "G4P4K"}, set(FULL_LAYERS) - {34, 38, 62})
-        self.assertTrue(all(settings[i] is None for i in range(78) if i not in FULL_LAYERS))
+        self.assertEqual(
+            {i for i, s in enumerate(settings) if s == "native"}, {34, 38, 62}
+        )
+        self.assertEqual(
+            {i for i, s in enumerate(settings) if s == "G4P4K"},
+            set(FULL_LAYERS) - {34, 38, 62},
+        )
+        self.assertTrue(
+            all(settings[i] is None for i in range(78) if i not in FULL_LAYERS)
+        )
         os.environ["GLM5_PREFILL_PIVOT_NATIVE_LAYERS"] = "35"
         with self.assertRaisesRegex(ValueError, "not an indexer layer"):
             resolve_prefill_pivot_layers(model_config())
@@ -86,7 +97,11 @@ class PrefillPivotPolicyTest(unittest.TestCase):
         config = model_config()
         config._is_glm52_architecture = True
         expected = tuple(
-            None if i not in FULL_LAYERS else "native" if i in (34, 38, 62) else "G4P4K"
+            None
+            if i not in FULL_LAYERS
+            else "native"
+            if i in (34, 38, 62)
+            else "G4P4K"
             for i in range(78)
         )
         with patch.dict(os.environ, {}, clear=True):
@@ -101,6 +116,73 @@ class PrefillPivotPolicyTest(unittest.TestCase):
                 [i for i, setting in enumerate(settings) if setting == "native"],
                 [6, 34, 38, 62],
             )
+
+    def test_glm5_index_reuse_mode_four_modes_and_aliases(self):
+        config = model_config()
+        config._is_glm52_architecture = True
+        self.path.write_text("invalid json ignored when GLM5_INDEX_REUSE_MODE is set")
+        expected_native_by_mode = {
+            "baseline": set(FULL_LAYERS),
+            "all_g4p4k": set(),
+            "native_3": {34, 38, 62},
+            "native_7": {34, 38, 42, 46, 50, 54, 62},
+        }
+        aliases = {
+            "baseline": ("baseline", "NATIVE", " off ", "mode1", "1"),
+            "all_g4p4k": ("all_g4p4k", "G4P4K", "all_reuse", "mode2", "2"),
+            "native_3": ("native_3", "native_34_38_62", "mode3", "3"),
+            "native_7": ("native_7", "native_34_38_42_46_50_54_62", "mode4", "4"),
+        }
+        for canonical, raw_values in aliases.items():
+            expected_native = expected_native_by_mode[canonical]
+            expected_g4p4k = set(FULL_LAYERS) - expected_native
+            for raw in raw_values:
+                with self.subTest(canonical=canonical, raw=raw):
+                    self.assertEqual(resolve_glm53_index_reuse_mode(raw), canonical)
+                    with patch.dict(
+                        os.environ,
+                        {
+                            GLM5_INDEX_REUSE_ENV: raw,
+                            "GLM5_PREFILL_PIVOT_MODE": "off",
+                            "GLM5_PREFILL_PIVOT_LAYER_CONFIG": str(self.path),
+                            "GLM5_PREFILL_PIVOT_NATIVE_LAYERS": "2",
+                        },
+                    ):
+                        settings = resolve_prefill_pivot_layers(config)
+                        self.assertEqual(len(settings), 78)
+                        self.assertEqual(
+                            {i for i, s in enumerate(settings) if s == "native"},
+                            expected_native,
+                        )
+                        self.assertEqual(
+                            {i for i, s in enumerate(settings) if s == "G4P4K"},
+                            expected_g4p4k,
+                        )
+                        self.assertTrue(
+                            all(settings[i] is None for i in SHARED_LAYERS)
+                        )
+                        mtp_cfg = model_config()
+                        mtp_cfg.is_mtp, mtp_cfg.num_layers = True, 1
+                        self.assertEqual(
+                            resolve_prefill_pivot_layers(mtp_cfg), ("native",)
+                        )
+
+        for bad in ("unknown", "native_5", "mode0", "mode5", "34,38,62"):
+            with self.subTest(bad=bad):
+                with patch.dict(os.environ, {GLM5_INDEX_REUSE_ENV: bad}):
+                    with self.assertRaisesRegex(ValueError, GLM5_INDEX_REUSE_ENV):
+                        resolve_prefill_pivot_layers(config)
+                    mtp_cfg = model_config()
+                    mtp_cfg.is_mtp, mtp_cfg.num_layers = True, 1
+                    with self.assertRaisesRegex(ValueError, GLM5_INDEX_REUSE_ENV):
+                        resolve_prefill_pivot_layers(mtp_cfg)
+
+        wrong_layers_cfg = model_config()
+        wrong_layers_cfg.num_layers = 61
+        wrong_layers_cfg.indexer_types = wrong_layers_cfg.indexer_types[:61]
+        with patch.dict(os.environ, {GLM5_INDEX_REUSE_ENV: "all_g4p4k"}):
+            with self.assertRaisesRegex(ValueError, "78-layer GLM-5.3"):
+                resolve_prefill_pivot_layers(wrong_layers_cfg)
 
     def test_invalid_configuration_fails_instead_of_silent_fallback(self):
         invalid = [
@@ -167,13 +249,9 @@ class PrefillPivotPolicyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "model initializer"):
             PrefillPivotConfig.resolve(2048)
 
-    def test_real_model_construction_and_graph_clones_keep_each_layer_choice(self):
-        # Tiny CPU weights and stand-ins for unrelated linears/MLPs avoid loading
-        # a model. The model -> decoder -> MLA -> Indexer -> IndexerOp chain is real.
+    def _build_mocked_glm53_model(self, config):
         from rtp_llm.models_py.model_desc import generic_moe as module
-        from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
 
-        config = model_config()
         config.quant_config = None
         config.layernorm_eps = 1e-6
         config.moe_layer_index = []
@@ -199,9 +277,9 @@ class PrefillPivotPolicyTest(unittest.TestCase):
         parallel = SimpleNamespace(get_attn_tp_size=lambda: 8)
         moe = SimpleNamespace(moe_strategy="")
 
-        def init_base(obj, model_config, *args, **kwargs):
+        def init_base(obj, model_cfg, *args, **kwargs):
             nn.Module.__init__(obj)
-            obj.layer_num = model_config.num_layers
+            obj.layer_num = model_cfg.num_layers
 
         with (
             patch.object(module.GptModelBase, "__init__", init_base),
@@ -213,6 +291,79 @@ class PrefillPivotPolicyTest(unittest.TestCase):
             patch.object(
                 module, "Embedding", side_effect=lambda *a, **k: nn.Identity()
             ),
+            patch.object(module, "DenseMLP", side_effect=lambda *a, **k: nn.Identity()),
+            patch.object(module, "resolve_glm5_cmp_enabled", return_value=False),
+        ):
+            return module.GenericMoeModel(config, parallel, weights, moe, 4)
+
+    def test_real_model_construction_and_graph_clones_keep_each_layer_choice(self):
+        from rtp_llm.models_py.model_desc import generic_moe as module
+        from rtp_llm.models_py.model_desc.generic_moe_mtp import GenericMoeMTPModel
+
+        for default, overrides in [
+            ("native", {}),
+            ("G4P4K", {}),
+            ("native", {"2": "G4P4K", "74": "G4P4K"}),
+        ]:
+            with self.subTest(default=default, overrides=overrides):
+                self.path.write_text(
+                    json.dumps({"default": default, "layers": overrides})
+                )
+                config = model_config()
+                model = self._build_mocked_glm53_model(config)
+                for i, layer in enumerate(model.layers):
+                    indexer = layer.self_attn.indexer
+                    if i not in FULL_LAYERS:
+                        self.assertIsNone(indexer)
+                        continue
+                    expected = (
+                        PrefillPivotConfig()
+                        if overrides.get(str(i), default) == "G4P4K"
+                        else None
+                    )
+                    self.assertEqual(indexer.indexer_op._prefill_pivot, expected)
+                    clone = layer.clone_for_cuda_graph()
+                    self.assertIs(clone.self_attn.indexer, indexer)
+
+        mtp_cfg = model_config()
+        mtp_cfg._is_glm52_architecture = True
+        mtp_cfg.quant_config = None
+        mtp_cfg.layernorm_eps = 1e-6
+        mtp_cfg.moe_layer_index = []
+        mtp_cfg.activation_type = None
+        attn = mtp_cfg.attn_config
+        for key, value in dict(
+            head_num=64,
+            nope_head_dim=128,
+            rope_head_dim=64,
+            kv_lora_rank=512,
+            v_head_dim=128,
+            q_lora_rank=0,
+            kernel_tokens_per_block=64,
+            tokens_per_block=64,
+        ).items():
+            setattr(attn, key, value)
+        attn.rope_config = SimpleNamespace(indexer_is_neox_style=True)
+        mtp_cfg.is_mtp, mtp_cfg.num_layers = True, 1
+        weights = SimpleNamespace(
+            weights=[defaultdict(lambda: torch.ones(128))],
+            global_weights=defaultdict(lambda: torch.ones(128)),
+            get_global_weight=lambda key: torch.ones(128),
+        )
+        parallel = SimpleNamespace(get_attn_tp_size=lambda: 8)
+        moe = SimpleNamespace(moe_strategy="")
+
+        def init_base(obj, model_cfg, *args, **kwargs):
+            nn.Module.__init__(obj)
+            obj.layer_num = model_cfg.num_layers
+
+        with (
+            patch.object(module.GptModelBase, "__init__", init_base),
+            patch.object(
+                module.LinearFactory,
+                "create_linear_from_weights",
+                side_effect=lambda *a, **k: nn.Identity(),
+            ),
             patch(
                 "rtp_llm.models_py.model_desc.generic_moe_mtp.Embedding",
                 side_effect=lambda *a, **k: nn.Identity(),
@@ -220,32 +371,83 @@ class PrefillPivotPolicyTest(unittest.TestCase):
             patch.object(module, "DenseMLP", side_effect=lambda *a, **k: nn.Identity()),
             patch.object(module, "resolve_glm5_cmp_enabled", return_value=False),
         ):
-            for default, overrides in [
-                ("native", {}),
-                ("G4P4K", {}),
-                ("native", {"2": "G4P4K", "74": "G4P4K"}),
-            ]:
-                with self.subTest(default=default, overrides=overrides):
-                    self.path.write_text(
-                        json.dumps({"default": default, "layers": overrides})
-                    )
-                    model = module.GenericMoeModel(config, parallel, weights, moe, 4)
-                    for i, layer in enumerate(model.layers):
-                        indexer = layer.self_attn.indexer
-                        if i not in FULL_LAYERS:
-                            self.assertIsNone(indexer)
-                            continue
-                        expected = (
-                            PrefillPivotConfig()
-                            if overrides.get(str(i), default) == "G4P4K"
-                            else None
-                        )
-                        self.assertEqual(indexer.indexer_op._prefill_pivot, expected)
-                        clone = layer.clone_for_cuda_graph()
-                        self.assertIs(clone.self_attn.indexer, indexer)
-            config.is_mtp, config.num_layers = True, 1
-            mtp = GenericMoeMTPModel(config, parallel, weights, moe, 4)
+            mtp = GenericMoeMTPModel(mtp_cfg, parallel, weights, moe, 4)
             self.assertIsNone(mtp.layers[0].self_attn.indexer.indexer_op._prefill_pivot)
+
+    def test_group_index_reuse_preserves_cross_layer_topk_sharing(self):
+        """Verify all 4 GLM5_INDEX_REUSE_MODE modes keep cross-layer Top-2048 sharing intact."""
+        expected_native_by_mode = {
+            "baseline": set(FULL_LAYERS),
+            "all_g4p4k": set(),
+            "native_3": {34, 38, 62},
+            "native_7": {34, 38, 42, 46, 50, 54, 62},
+        }
+        fmha_impl = SimpleNamespace(
+            is_sparse=lambda: True,
+            fmha_params=None,
+            attn_inputs=SimpleNamespace(is_prefill=True),
+            cp_params=None,
+        )
+        num_queries = 9
+        hidden = torch.zeros(num_queries, 128)
+
+        for mode_name, native_set in expected_native_by_mode.items():
+            with self.subTest(mode=mode_name):
+                with patch.dict(os.environ, {GLM5_INDEX_REUSE_ENV: mode_name}):
+                    cfg = model_config()
+                    cfg._is_glm52_architecture = True
+                    model = self._build_mocked_glm53_model(cfg)
+
+                prev_topk = None
+                latest_full_layer = None
+                latest_full_tensor = None
+                for layer_idx, decoder_layer in enumerate(model.layers):
+                    attn_mod = decoder_layer.self_attn
+                    if layer_idx in FULL_LAYERS:
+                        self.assertFalse(attn_mod.reuse_topk_indices)
+                        self.assertIsNotNone(attn_mod.indexer)
+                        expected_pivot = (
+                            None if layer_idx in native_set else PrefillPivotConfig()
+                        )
+                        self.assertEqual(
+                            attn_mod.indexer.indexer_op._prefill_pivot, expected_pivot
+                        )
+                        # Simulate full layer (native or G4P4K) returning [num_queries, 2048]
+                        tag = 100000 + layer_idx * 10 + (0 if expected_pivot is None else 1)
+                        produced = torch.full(
+                            (num_queries, 2048), tag, dtype=torch.int32
+                        )
+                        with patch.object(
+                            attn_mod.indexer, "forward", return_value=produced
+                        ) as mocked_idx:
+                            out_topk = attn_mod._run_sparse_indexer(
+                                hidden,
+                                hidden,
+                                hidden,
+                                None,
+                                fmha_impl,
+                                prev_topk_indices=prev_topk,
+                            )
+                            mocked_idx.assert_called_once()
+                        self.assertIs(out_topk, produced)
+                        prev_topk = out_topk
+                        latest_full_layer = layer_idx
+                        latest_full_tensor = produced
+                    else:
+                        self.assertTrue(attn_mod.reuse_topk_indices)
+                        self.assertIsNone(attn_mod.indexer)
+                        # Shared layers 3..5 reuse 2, 7..9 reuse 6, ..., 75..77 reuse 74
+                        self.assertEqual((layer_idx - 2) // 4 * 4 + 2, latest_full_layer)
+                        out_topk = attn_mod._run_sparse_indexer(
+                            hidden,
+                            hidden,
+                            hidden,
+                            None,
+                            fmha_impl,
+                            prev_topk_indices=prev_topk,
+                        )
+                        self.assertIs(out_topk, latest_full_tensor)
+                        prev_topk = out_topk
 
     def test_decode_and_mtp_dispatch_never_calls_prefill(self):
         from rtp_llm.models_py.modules.hybrid.indexer import Indexer
@@ -282,6 +484,7 @@ class PrefillPivotPolicyGpuTest(unittest.TestCase):
         env = patch.dict(
             os.environ,
             {
+                GLM5_INDEX_REUSE_ENV: "",
                 "GLM5_DECODE_PIVOT_MODE": "off",
                 "GLM5_INDEXER_POOL_REUSE_STEPS": "0",
                 "GLM5_PREFILL_PIVOT_GROUP_SIZE": "4",
@@ -317,6 +520,7 @@ class PrefillPivotPolicyGpuTest(unittest.TestCase):
         # Mock only cache transport; run production dispatch, proxy, recall,
         # refine, native fallback and TopK kernels on the actual GPU.
         from rtp_llm.models_py.modules.base.cuda import indexer_op as module
+        from rtp_llm.models_py.modules.hybrid.mla_attention import MlaAttention
 
         for batch in (1, 2, 4):
             with self.subTest(batch=batch):
@@ -376,6 +580,28 @@ class PrefillPivotPolicyGpuTest(unittest.TestCase):
                             ids = actual[i][valid[i]]
                             self.assertEqual(ids.numel(), min(2048, count))
                             self.assertEqual(ids.unique().numel(), ids.numel())
+
+                        # Verify real GPU G4P4K/native Top-2048 indices are directly
+                        # consumable by the 3 subsequent shared DSA layers & MTP share.
+                        fmha_stub = SimpleNamespace(is_sparse=lambda: True)
+                        prev = actual
+                        for shared_offset in (1, 2, 3):
+                            shared_attn = SimpleNamespace(
+                                layer_idx=6 + shared_offset,
+                                reuse_topk_indices=True,
+                                indexer=None,
+                            )
+                            reused = MlaAttention._run_sparse_indexer(
+                                shared_attn,
+                                None,
+                                None,
+                                None,
+                                None,
+                                fmha_stub,
+                                prev_topk_indices=prev,
+                            )
+                            self.assertIs(reused, actual)
+                            prev = reused
 
     def test_decode_graph_replay_multiple_batch_sizes_and_changing_inputs(self):
         for batch in (1, 2, 4, 8):

@@ -7,7 +7,26 @@ full-context Indexer, not a numerically equivalent optimization.
 
 ## Configuration
 
-The 78-layer GLM-5.3 target uses the built-in per-layer policy described below.
+### GLM-5.3 4-mode environment control (`GLM5_INDEX_REUSE_MODE`)
+
+For the 78-layer GLM-5.3 target model (21 physical indexer layers at
+`0,1,2,6,10,14,18,22,26,30,34,38,42,46,50,54,58,62,66,70,74` and 57 cross-layer
+shared layers), set `GLM5_INDEX_REUSE_MODE` on the worker to select one of the
+four prefill group-index-reuse modes:
+
+| Mode (`GLM5_INDEX_REUSE_MODE`) | Aliases | `native` (original DSA) layers | `G4P4K` (group index reuse) layers |
+| :--- | :--- | :--- | :--- |
+| `baseline` | `mode1`, `native`, `off` | All 21 indexer layers | None (0 layers) |
+| `all_g4p4k` | `mode2`, `g4p4k`, `all_reuse` | None (0 layers) | All 21 indexer layers |
+| `native_3` | `mode3`, `native_34_38_62` | `34, 38, 62` (3 layers) | Remaining 18 indexer layers |
+| `native_7` | `mode4`, `native_34_38_42_46_50_54_62` | `34, 38, 42, 46, 50, 54, 62` (7 layers) | Remaining 14 indexer layers |
+
+Within-layer group index reuse (`G4P4K`) is completely orthogonal to GLM-5.3's
+cross-layer index cache (`ENABLE_GLM52_SHARED_INDEXER_KV_CACHE=1`): every full
+indexer layer—whether configured as `native` or `G4P4K`—emits per-query Top-2048
+indices (`[num_queries, 2048]`) that are directly reused by the subsequent 3
+shared layers (`3..5` reuse `2`, `7..9` reuse `6`, ..., `75..77` reuse `74`).
+
 For other models using the legacy opt-in path, set these on the **prefill** worker:
 
 ```json
@@ -38,12 +57,9 @@ the decode `GLM5_INDEXER_POOL_*` options remain independent.
 
 ### Per-layer G4P4K / native selection
 
-GLM-5.3 always uses native per-query selection at physical indexer layers
-34, 38 and 62. Every other indexer defaults to G4P4K. Shared layers consume
-the preceding indexer’s Top-K. Model initialization ignores
-`GLM5_PREFILL_PIVOT_MODE` and `GLM5_PREFILL_PIVOT_NATIVE_LAYERS` for this target.
-
-Optionally configure the other indexers with a JSON file available to every worker:
+When `GLM5_INDEX_REUSE_MODE` is unset, GLM-5.3 defaults to `native_3` (native
+per-query selection at physical indexer layers 34, 38 and 62, and G4P4K at every
+other indexer), with optional JSON overrides via `GLM5_PREFILL_PIVOT_LAYER_CONFIG`:
 
 ```bash
 export GLM5_PREFILL_PIVOT_LAYER_CONFIG=/absolute/path/pivot_layers.json
@@ -56,16 +72,10 @@ export GLM5_PREFILL_PIVOT_LAYER_CONFIG=/absolute/path/pivot_layers.json
 }
 ```
 
-Only `native` and `G4P4K` are accepted. The default is `native`; unspecified
-indexer layers use the file's `default`. `{"default":"G4P4K"}` enables every indexer except the three fixed native layers,
-and `{"default":"native"}` disables prefill PIVOT everywhere. G4P4K fixes
-group size 4, candidate budget 4096, local window 4 and minimum KV length 32768;
-the global group/budget/window/minimum environment variables apply only to the
-legacy `refine` mode. Final selection remains Top-2048.
-
-[The GLM-5.3 configuration example](examples/glm53_prefill_pivot_layers.json)
-lists all 21 indexer layers explicitly. The three fixed native layers take precedence.
-Change any value to `native` to disable query-group reuse at that layer.
+Only `native` and `G4P4K` are accepted. G4P4K fixes group size 4, candidate
+budget 4096, local window 4 and minimum KV length 32768; the global
+group/budget/window/minimum environment variables apply only to the legacy
+`refine` mode. Final selection remains Top-2048.
 
 Keys are **zero-based physical model layer IDs**, not compact indexer IDs.
 GLM-5.3's 78-layer target model has 21 indexers at
@@ -77,20 +87,12 @@ duplicate keys, unknown fields and invalid settings fail initialization.
 The extra MTP layer is excluded; its local layer numbering must not select a
 target-model policy accidentally.
 
-The file is read once per model initialization, with its SHA256 and resolved
-indexer settings logged. Restart the service to change policies; do not reuse
-KV caches across policies. Existing `off` and `refine` runs ignore this file.
-No environment or file lookup is added to the forward path, and the existing
-PIVOT kernels are unchanged.
-
 This mode is **prefill only**. Multiple requests and unequal sequence lengths
 use the existing ragged boundary checks: groups never cross requests and
 short/boundary/tail rows use native selection. Decode and MTP retain their
 existing dispatch. Decode CUDA graphs can be enabled (for example,
 `--enable_cuda_graph 1 --decode_capture_config 1,2,3,4`) while prefill remains
-eager. The PIVOT prefill operation itself is not graph-capturable. Actual
-request batching still depends on scheduler token/KV budgets; graph capture
-sizes and HTTP concurrency alone do not determine the executing GPU batch.
+eager. The PIVOT prefill operation itself is not graph-capturable.
 
 Regression tests (run on a supported CUDA GPU):
 

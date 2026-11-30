@@ -9,6 +9,56 @@ from typing import Any, Optional
 
 from rtp_llm.utils.dsa_indexing import dsa_layer_has_indexer
 
+GLM5_INDEX_REUSE_ENV = "GLM5_INDEX_REUSE_MODE"
+GLM53_FULL_INDEXER_LAYERS = frozenset({0, 1, 2, *range(6, 78, 4)})
+
+# Four supported prefill group-index-reuse modes for 78-layer GLM-5.3:
+#   1. baseline:  all 21 full indexer layers run original DSA ("native")
+#   2. all_g4p4k: all 21 full indexer layers run group index reuse ("G4P4K")
+#   3. native_3:  layers 34, 38, 62 run "native"; other 18 full layers run "G4P4K"
+#   4. native_7:  layers 34, 38, 42, 46, 50, 54, 62 run "native"; other 14 run "G4P4K"
+# The 57 shared layers always get None here and continue reusing the preceding
+# full layer's per-query Top-2048 indices across layers without interference.
+GLM53_INDEX_REUSE_MODES: dict[str, tuple[str, frozenset[int]]] = {
+    "baseline": ("native", frozenset()),
+    "all_g4p4k": ("G4P4K", frozenset()),
+    "native_3": ("G4P4K", frozenset({34, 38, 62})),
+    "native_7": ("G4P4K", frozenset({34, 38, 42, 46, 50, 54, 62})),
+}
+
+_GLM53_MODE_ALIASES: dict[str, str] = {
+    "baseline": "baseline",
+    "native": "baseline",
+    "off": "baseline",
+    "mode1": "baseline",
+    "1": "baseline",
+    "all_g4p4k": "all_g4p4k",
+    "g4p4k": "all_g4p4k",
+    "all_reuse": "all_g4p4k",
+    "mode2": "all_g4p4k",
+    "2": "all_g4p4k",
+    "native_3": "native_3",
+    "native_34_38_62": "native_3",
+    "mode3": "native_3",
+    "3": "native_3",
+    "native_7": "native_7",
+    "native_34_38_42_46_50_54_62": "native_7",
+    "mode4": "native_7",
+    "4": "native_7",
+}
+
+
+def resolve_glm53_index_reuse_mode(raw: str) -> str:
+    """Normalize a GLM5_INDEX_REUSE_MODE value to one of the 4 canonical modes."""
+    canonical = _GLM53_MODE_ALIASES.get(raw.strip().lower())
+    if canonical is None:
+        valid = ", ".join(GLM53_INDEX_REUSE_MODES)
+        raise ValueError(
+            f"Unsupported {GLM5_INDEX_REUSE_ENV}={raw!r}; "
+            f"expected one of: {valid} (or aliases mode1..mode4)"
+        )
+    return canonical
+
 
 def _unique_keys(pairs):
     result = {}
@@ -32,6 +82,10 @@ def resolve_prefill_pivot_layers(config: Any) -> Optional[tuple[Optional[str], .
     Shared layers have no Indexer and get None. MTP layers stay native and do
     not interpret the target model's layer IDs as their local layer IDs.
     """
+    raw_reuse_mode = os.environ.get(GLM5_INDEX_REUSE_ENV, "").strip()
+    reuse_mode = (
+        resolve_glm53_index_reuse_mode(raw_reuse_mode) if raw_reuse_mode else None
+    )
     num_layers = int(config.num_layers)
     # The 78-layer GLM-5.3 target always uses the layerwise prefill policy.
     glm53_target = (
@@ -39,7 +93,7 @@ def resolve_prefill_pivot_layers(config: Any) -> Optional[tuple[Optional[str], .
         and num_layers == 78
         and not getattr(config, "is_mtp", False)
     )
-    if not glm53_target:
+    if reuse_mode is None and not glm53_target:
         mode = os.environ.get("GLM5_PREFILL_PIVOT_MODE", "off").strip().lower()
         if mode != "layerwise":
             return None
@@ -58,6 +112,30 @@ def resolve_prefill_pivot_layers(config: Any) -> Optional[tuple[Optional[str], .
     full_layers = {i for i in range(num_layers) if dsa_layer_has_indexer(config, i)}
     if not full_layers:
         raise ValueError("Layerwise PIVOT requires at least one indexer layer")
+
+    if reuse_mode is not None:
+        if num_layers != 78 or full_layers != GLM53_FULL_INDEXER_LAYERS:
+            raise ValueError(
+                f"{GLM5_INDEX_REUSE_ENV} requires the 78-layer GLM-5.3 21-indexer "
+                f"layout, got num_layers={num_layers} full_layers={sorted(full_layers)}"
+            )
+        default_setting, forced_native = GLM53_INDEX_REUSE_MODES[reuse_mode]
+        settings = [
+            (
+                None
+                if i not in full_layers
+                else ("native" if i in forced_native else default_setting)
+            )
+            for i in range(num_layers)
+        ]
+        logging.info(
+            "Layerwise prefill PIVOT config=%s=%s settings=%s "
+            "(G4P4K: group=4, candidates=4096, window=4, min_kv=32768)",
+            GLM5_INDEX_REUSE_ENV,
+            reuse_mode,
+            {i: settings[i] for i in sorted(full_layers)},
+        )
+        return tuple(settings)
 
     path = os.environ.get("GLM5_PREFILL_PIVOT_LAYER_CONFIG", "").strip()
     if glm53_target:
