@@ -328,6 +328,19 @@ class CkptDatabase(BaseDatabase):
                 raise
             else:
                 loader.close()
+                try:
+                    get_stats = getattr(loader, "get_stats", None)
+                    stats = {} if get_stats is None else dict(get_stats())
+                except Exception:
+                    logging.warning("FastSafeTensors stats unavailable", exc_info=True)
+                    stats = {}
+                transport_stats = {
+                    name: value
+                    for name, value in stats.items()
+                    if name.startswith("gdr_") or name in ("tcp_bytes", "h2d_bytes", "read_requests", "read_time_us", "cleanup_errors")
+                }
+                if transport_stats:
+                    logging.info("FastSafeTensors transport: %s", transport_stats)
 
         return iterator(device)
 
