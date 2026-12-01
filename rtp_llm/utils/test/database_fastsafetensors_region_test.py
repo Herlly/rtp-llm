@@ -10,6 +10,12 @@ from unittest.mock import Mock, patch
 from rtp_llm.utils.database import CkptDatabase
 
 
+def setUpModule() -> None:
+    local_device = patch("torch.cuda.current_device", return_value=0)
+    local_device.start()
+    unittest.addModuleCleanup(local_device.stop)
+
+
 class _FakeCkptFile:
     def __init__(self, file_name: str) -> None:
         self.file_name = file_name
@@ -63,6 +69,22 @@ class FastsafetensorsLifecycleTest(unittest.TestCase):
             local_copyout_filter=local_filter,
             stacked_moe_tensors=stacked,
         )
+
+    def test_second_node_uses_local_device_and_keeps_world_group(self) -> None:
+        self.group.rank.return_value = 5
+        self.loader.iterate_weights.return_value = ()
+        with (
+            patch("torch.distributed.is_initialized", return_value=True),
+            patch("torch.distributed.group.WORLD", self.group),
+            patch("torch.cuda.current_device", return_value=1) as current_device,
+        ):
+            list(self._iterator())
+            args, kwargs = self.package.AutoLoader.call_args
+            self.assertIs(args[0], self.group)
+            self.assertEqual(kwargs["device"], "cuda:1")
+            list(self.database.fastsafetensors_weights_iterator("cuda:2", False))
+            self.assertEqual(self.package.AutoLoader.call_args.kwargs["device"], "cuda:2")
+            current_device.assert_called_once_with()
 
     def test_dual_failure_preserves_iteration_error(self) -> None:
         primary = ValueError("iteration failed")

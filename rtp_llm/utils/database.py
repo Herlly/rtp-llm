@@ -282,7 +282,8 @@ class CkptDatabase(BaseDatabase):
                 [file.file_name for file in self.pretrain_file_list]
             )
             if device == "cuda":
-                device = f"cuda:{pg.rank()}"
+                # WORLD ranks span nodes; CUDA ordinals are local to this process.
+                device = f"cuda:{torch.cuda.current_device()}"
                 logging.debug(f"origin device is cuda, set to {device}")
 
             if force_nogds or os.environ.get("FASTSAFETENSORS_NOGDS", "0") == "1":
@@ -321,6 +322,19 @@ class CkptDatabase(BaseDatabase):
                 raise
             else:
                 loader.close()
+                try:
+                    get_stats = getattr(loader, "get_stats", None)
+                    if get_stats is not None:
+                        transport = {
+                            key: value
+                            for key, value in get_stats().items()
+                            if key.startswith("gdr_")
+                            or key in ("tcp_bytes", "h2d_bytes", "read_requests", "read_time_us", "cleanup_errors")
+                        }
+                        if transport:
+                            logging.info("FastSafeTensors transport rank=%s device=%s: %s", pg.rank(), device, transport)
+                except Exception:
+                    logging.warning("FastSafeTensors stats unavailable", exc_info=True)
 
         return iterator(device, use_tqdm_on_load)
 
